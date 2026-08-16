@@ -8,7 +8,7 @@ const keys = loadKeys();
 const providers = mergeCustomProviders(DEFAULT_PROVIDERS, keys.customProviders);
 const quota = new QuotaTracker();
 const router = new Router(providers, quota, (p) => keys.hasKey(p));
-const api = new InProcessApi({ router, quota, keys });
+const api = new InProcessApi({ router, quota, keys, projectRoot: process.cwd(), permissions: new Map() });
 
 const configured = router.configuredProviders();
 if (configured.length === 0) {

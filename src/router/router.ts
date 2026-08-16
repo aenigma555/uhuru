@@ -19,15 +19,19 @@ export interface RouteRequest {
 
 function matchModel(provider: Provider, want: string): ModelEntry | undefined {
   const q = want.toLowerCase();
-  return provider.models.find(
-    (model) =>
-      model.id.toLowerCase() === q ||
-      model.upstreamModel.toLowerCase() === q ||
-      (q.includes("/") && model.id.toLowerCase().endsWith(q.split("/").pop() ?? "")),
-  );
+  const bare = !q.includes("/");
+  return provider.models.find((model) => {
+    const id = model.id.toLowerCase();
+    const upstream = model.upstreamModel.toLowerCase();
+    if (id === q || upstream === q) return true;
+    if (bare && (id.endsWith(`/${q}`) || upstream.endsWith(`/${q}`))) return true;
+    return false;
+  });
 }
 
 export class Router {
+  private rotation: Record<string, number> = {};
+
   constructor(
     private providers: Provider[],
     private quota: QuotaTracker,
@@ -36,6 +40,10 @@ export class Router {
 
   configuredProviders(): Provider[] {
     return this.providers.filter((p) => this.hasKey(p));
+  }
+
+  allProviders(): Provider[] {
+    return this.providers;
   }
 
   allModels(): ModelEntry[] {
@@ -85,13 +93,27 @@ export class Router {
     }
     scored.sort((a, b) => b.score - a.score);
 
+    const key = strategy;
+    let rot = this.rotation[key] ?? 0;
+    const groups: Array<Array<{ provider: Provider; model: ModelEntry; score: number }>> = [];
     for (const s of scored) {
-      decisions.push({
-        provider: s.provider,
-        model: s.model,
-        reason: `strategy ${strategy} score ${s.score.toFixed(1)}${pinned ? " (fallback)" : ""}`,
-      });
+      const last = groups[groups.length - 1];
+      if (last && last[0].score === s.score) last.push(s);
+      else groups.push([s]);
     }
+    for (const group of groups) {
+      const shift = rot % group.length;
+      rot++;
+      for (let i = 0; i < group.length; i++) {
+        const s = group[(i + shift) % group.length];
+        decisions.push({
+          provider: s.provider,
+          model: s.model,
+          reason: `strategy ${strategy} score ${s.score.toFixed(1)}${pinned ? " (fallback)" : ""}`,
+        });
+      }
+    }
+    this.rotation[key] = rot;
     return decisions;
   }
 

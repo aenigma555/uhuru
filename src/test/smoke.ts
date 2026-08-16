@@ -1,10 +1,12 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { KeyStore } from "../config/keys.js";
 import type { EngineOptions } from "../core/engine.js";
+import { resolvePath } from "../core/tools.js";
 import { UsageHistory } from "../history.js";
 import { createMockProvider } from "../mock/provider.js";
+import { stripProviderExtensions } from "../providers/openai.js";
 import { QuotaTracker } from "../quota.js";
 import { Router } from "../router/router.js";
 import { loadJSON, saveJSON } from "../storage.js";
@@ -77,7 +79,7 @@ async function main(): Promise<void> {
   const keys = new KeyStore({ keys: { MOCK_A_KEY: "a", MOCK_B_KEY: "b" }, customProviders: [] });
   const quota = new QuotaTracker();
   const router = new Router(providers, quota, (p) => keys.hasKey(p));
-  const engine: EngineOptions = { router, quota, keys };
+  const engine: EngineOptions = { router, quota, keys, projectRoot: process.cwd(), permissions: new Map() };
   const api = new InProcessApi(engine);
 
   const models = await api.models();
@@ -168,7 +170,7 @@ async function main(): Promise<void> {
           upstreamModel: "mock-d/model",
           contextWindow: 4096,
           quality: 3,
-          speed: 3,
+          speed: 2,
           supportsTools: true,
           supportsVision: false,
           reasoning: false,
@@ -180,7 +182,7 @@ async function main(): Promise<void> {
   const tpmKeys = new KeyStore({ keys: { MOCK_C_KEY: "c", MOCK_D_KEY: "d" }, customProviders: [] });
   const tpmQuota = new QuotaTracker();
   const tpmRouter = new Router(tpmProviders, tpmQuota, (p) => tpmKeys.hasKey(p));
-  const tpmApi = new InProcessApi({ router: tpmRouter, quota: tpmQuota, keys: tpmKeys });
+  const tpmApi = new InProcessApi({ router: tpmRouter, quota: tpmQuota, keys: tpmKeys, projectRoot: process.cwd(), permissions: new Map() });
 
   async function tpmSend(text: string): Promise<string> {
     let model = "";
@@ -198,6 +200,73 @@ async function main(): Promise<void> {
   const tpmQ = await tpmApi.quota();
   const c = tpmQ.find((x) => x.provider === "mock-c");
   check("mock-c blocked by tpm (not rpm)", c?.blocked === true && c.reason === "tpm", JSON.stringify(c));
+
+  const mockE = await createMockProvider({ name: "mock-e", modelId: "mock-e/model" });
+  const mockF = await createMockProvider({ name: "mock-f", modelId: "mock-f/model" });
+  const tieProviders: Provider[] = [
+    {
+      id: "mock-e",
+      name: "Mock E",
+      kind: "openai",
+      baseUrl: mockE.url,
+      keyEnv: "MOCK_E_KEY",
+      models: [
+        {
+          id: "mock-e/model",
+          providerId: "mock-e",
+          upstreamModel: "mock-e/model",
+          contextWindow: 4096,
+          quality: 3,
+          speed: 3,
+          supportsTools: true,
+          supportsVision: false,
+          reasoning: false,
+        },
+      ],
+    },
+    {
+      id: "mock-f",
+      name: "Mock F",
+      kind: "openai",
+      baseUrl: mockF.url,
+      keyEnv: "MOCK_F_KEY",
+      models: [
+        {
+          id: "mock-f/model",
+          providerId: "mock-f",
+          upstreamModel: "mock-f/model",
+          contextWindow: 4096,
+          quality: 3,
+          speed: 3,
+          supportsTools: true,
+          supportsVision: false,
+          reasoning: false,
+        },
+      ],
+    },
+  ];
+  const tieKeys = new KeyStore({ keys: { MOCK_E_KEY: "e", MOCK_F_KEY: "f" }, customProviders: [] });
+  const tieQuota = new QuotaTracker();
+  const tieRouter = new Router(tieProviders, tieQuota, (p) => tieKeys.hasKey(p));
+  const tieApi = new InProcessApi({ router: tieRouter, quota: tieQuota, keys: tieKeys, projectRoot: process.cwd(), permissions: new Map() });
+
+  async function tiePick(text: string): Promise<string> {
+    let model = "";
+    for await (const ev of tieApi.chat({ messages: [{ role: "user", content: text }], strategy: "auto" })) {
+      model = ev.type === "delta" ? ev.model || model : model;
+    }
+    return model;
+  }
+  const p1 = await tiePick("hi");
+  const p2 = await tiePick("hi");
+  const p3 = await tiePick("hi");
+  const picks = [p1, p2, p3];
+  check(
+    "tied models rotate across requests",
+    picks.filter((m) => m === "mock-e/model").length >= 1 &&
+      picks.filter((m) => m === "mock-f/model").length >= 1,
+    JSON.stringify(picks),
+  );
 
   const mockOrch = await createMockProvider({ name: "mock-orch", modelId: "mock-orch/model", respondWithTool: true });
   const mockSub = await createMockProvider({ name: "mock-sub", modelId: "mock-sub/model" });
@@ -248,7 +317,7 @@ async function main(): Promise<void> {
   const agentKeys = new KeyStore({ keys: { MOCK_ORCH_KEY: "o", MOCK_SUB_KEY: "s" }, customProviders: [] });
   const agentQuota = new QuotaTracker();
   const agentRouter = new Router(agentProviders, agentQuota, (p) => agentKeys.hasKey(p));
-  const agentApi = new InProcessApi({ router: agentRouter, quota: agentQuota, keys: agentKeys });
+  const agentApi = new InProcessApi({ router: agentRouter, quota: agentQuota, keys: agentKeys, projectRoot: process.cwd(), permissions: new Map() });
 
   const agentEvents: Array<{ kind: string; task?: string; model?: string; text?: string; output?: string }> = [];
   let agentFinal = "";
@@ -276,6 +345,8 @@ async function main(): Promise<void> {
     quota: tpmQuota,
     keys: tpmKeys,
     history: new UsageHistory(),
+    projectRoot: process.cwd(),
+    permissions: new Map(),
   };
   const histApi = new InProcessApi(histEngine);
   let histModel = "";
@@ -311,10 +382,152 @@ async function main(): Promise<void> {
   const reloadedHistory = new UsageHistory(10, "test-history.json");
   check("usage history persists to disk", reloadedHistory.recent(5).length === 1 && reloadedHistory.recent(5)[0]?.model === "mock-a/model", JSON.stringify(reloadedHistory.recent(5)));
 
+  const root = mkdtempSync(join(tmpdir(), "uhuru-project-"));
+  check("resolvePath: inside", resolvePath(root, "notes.txt").inside === true);
+  check("resolvePath: nested inside", resolvePath(root, "src/main.ts").inside === true);
+  check("resolvePath: outside denied", resolvePath(root, "../outside.txt").inside === false);
+  check("resolvePath: absolute outside denied", resolvePath(root, "/etc/hosts").inside === false);
+
+  const mockTool = await createMockProvider({
+    name: "mock-tool",
+    modelId: "mock-tool/model",
+    toolCalls: [{ name: "write_file", arguments: JSON.stringify({ path: "notes.txt", content: "hello from agent" }) }],
+  });
+  const toolProviders: Provider[] = [
+    {
+      id: "mock-tool",
+      name: "Mock Tool",
+      kind: "openai",
+      baseUrl: mockTool.url,
+      keyEnv: "MOCK_TOOL_KEY",
+      models: [
+        {
+          id: "mock-tool/model",
+          providerId: "mock-tool",
+          upstreamModel: "mock-tool/model",
+          contextWindow: 4096,
+          quality: 3,
+          speed: 3,
+          supportsTools: true,
+          supportsVision: false,
+          reasoning: false,
+        },
+      ],
+    },
+  ];
+  const toolKeys = new KeyStore({ keys: { MOCK_TOOL_KEY: "t" }, customProviders: [] });
+  const toolQuota = new QuotaTracker();
+  const toolRouter = new Router(toolProviders, toolQuota, (p) => toolKeys.hasKey(p));
+  const toolPermissions = new Map<string, (allow: boolean) => void>();
+  const toolApi = new InProcessApi({
+    router: toolRouter,
+    quota: toolQuota,
+    keys: toolKeys,
+    projectRoot: root,
+    permissions: toolPermissions,
+  });
+
+  const toolEvents: string[] = [];
+  for await (const ev of toolApi.chat({
+    messages: [{ role: "user", content: "create a file for me" }],
+    agent: true,
+  })) {
+    if (ev.type === "tool") toolEvents.push(`${ev.status}:${ev.tool}`);
+  }
+  check("agent wrote file inside project", existsSync(join(root, "notes.txt")), "file missing");
+  check("file content correct", readFileSync(join(root, "notes.txt"), "utf8") === "hello from agent", "bad content");
+  check("tool events surfaced", toolEvents.includes("start:write_file") && toolEvents.includes("result:write_file"), JSON.stringify(toolEvents));
+
+  const mockOutside = await createMockProvider({
+    name: "mock-outside",
+    modelId: "mock-outside/model",
+    toolCalls: [{ name: "write_file", arguments: JSON.stringify({ path: "/etc/uhuru-test-xyz", content: "nope" }) }],
+  });
+  const outsideProviders: Provider[] = [
+    {
+      id: "mock-outside",
+      name: "Mock Outside",
+      kind: "openai",
+      baseUrl: mockOutside.url,
+      keyEnv: "MOCK_OUTSIDE_KEY",
+      models: [
+        {
+          id: "mock-outside/model",
+          providerId: "mock-outside",
+          upstreamModel: "mock-outside/model",
+          contextWindow: 4096,
+          quality: 3,
+          speed: 3,
+          supportsTools: true,
+          supportsVision: false,
+          reasoning: false,
+        },
+      ],
+    },
+  ];
+  const outsideKeys = new KeyStore({ keys: { MOCK_OUTSIDE_KEY: "o" }, customProviders: [] });
+  const outsideQuota = new QuotaTracker();
+  const outsideRouter = new Router(outsideProviders, outsideQuota, (p) => outsideKeys.hasKey(p));
+  const outsidePermissions = new Map<string, (allow: boolean) => void>();
+  const outsideApi = new InProcessApi({
+    router: outsideRouter,
+    quota: outsideQuota,
+    keys: outsideKeys,
+    projectRoot: root,
+    permissions: outsidePermissions,
+  });
+
+  let permissionAsked = false;
+  let deniedLine = false;
+  const outsideGen = outsideApi.chat({
+    messages: [{ role: "user", content: "write outside" }],
+    agent: true,
+  });
+  for await (const ev of outsideGen) {
+    if (ev.type === "permission") {
+      permissionAsked = true;
+      await outsideApi.respondPermission(ev.id, false);
+    }
+    if (ev.type === "tool" && ev.status === "error" && ev.detail.includes("denied")) deniedLine = true;
+  }
+  check("outside write asks permission", permissionAsked === true, "no permission event");
+  check("denied tool reported", deniedLine === true, "no denied line");
+  check("no file written outside", !existsSync("/etc/uhuru-test-xyz"), "file exists!");
+
+  const stripped = stripProviderExtensions([
+    {
+      role: "assistant",
+      content: null,
+      tool_calls: [
+        {
+          id: "call_1",
+          type: "function",
+          function: { name: "write_file", arguments: "{}" },
+          thoughtSignature: "El4-sig",
+        },
+      ],
+    },
+    { role: "user", content: "plain" },
+  ]);
+  const strippedCall = stripped[0].tool_calls?.[0];
+  check(
+    "openai body strips provider extensions from tool_calls",
+    strippedCall?.id === "call_1" &&
+      strippedCall.type === "function" &&
+      strippedCall.function.name === "write_file" &&
+      "thoughtSignature" in (strippedCall as unknown as Record<string, unknown>) === false,
+    JSON.stringify(strippedCall),
+  );
+  check("openai body leaves plain messages untouched", stripped[1].content === "plain");
+
+  await mockTool.close();
+  await mockOutside.close();
   await mockOrch.close();
   await mockSub.close();
   await mockC.close();
   await mockD.close();
+  await mockE.close();
+  await mockF.close();
   await mockA.close();
   await mockB.close();
 

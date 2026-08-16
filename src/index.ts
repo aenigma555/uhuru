@@ -1,6 +1,6 @@
 import { render } from "ink";
 import React from "react";
-import { loadKeys, mergeCustomProviders } from "./config/keys.js";
+import { loadKeys, mergeCustomProviders, resolveTemplates } from "./config/keys.js";
 import { DEFAULT_PROVIDERS } from "./config/providers.js";
 import type { EngineOptions } from "./core/engine.js";
 import { UsageHistory } from "./history.js";
@@ -14,11 +14,18 @@ import { InProcessApi } from "./tui/client.js";
 async function main(): Promise<void> {
   migrateLegacyData();
   const keys = loadKeys();
-  const providers = mergeCustomProviders(DEFAULT_PROVIDERS, keys.customProviders);
+  const providers = resolveTemplates(mergeCustomProviders(DEFAULT_PROVIDERS, keys.customProviders), keys);
   const quota = new QuotaTracker();
   const router = new Router(providers, quota, (p) => keys.hasKey(p));
   const history = new UsageHistory(100, "history.json");
-  const engine: EngineOptions = { router, quota, keys, history };
+  const engine: EngineOptions = {
+    router,
+    quota,
+    keys,
+    history,
+    projectRoot: process.cwd(),
+    permissions: new Map(),
+  };
 
   const loadedSession = loadJSON<SessionState>("session.json");
   const session: SessionState = {
@@ -43,6 +50,7 @@ async function main(): Promise<void> {
       ? `  session restored: ${session.messages.length} messages (${session.strategy}${session.orchestrate ? "·agent" : ""})`
       : "  fresh session",
   );
+  console.log(`  project: ${session.project ?? process.cwd()}`);
   console.log("");
 
   const instance = render(
@@ -52,6 +60,7 @@ async function main(): Promise<void> {
       initialStrategy: session.strategy,
       initialPinned: session.pinned,
       initialOrchestrate: session.orchestrate,
+      initialProject: session.project ?? process.cwd(),
       onSessionChange: (s) => {
         Object.assign(session, s);
         persistSession.run();

@@ -1,5 +1,7 @@
 import type { EngineOptions } from "../core/engine.js";
 import { runAgent, runChat } from "../core/engine.js";
+import { loadJSON, saveJSON } from "../storage.js";
+import { basename } from "node:path";
 import type { ChatRequest, ModelEntry } from "../types.js";
 
 export interface ModelInfo {
@@ -18,6 +20,7 @@ export interface ProviderInfo {
   name: string;
   kind: string;
   models: string[];
+  configured?: boolean;
 }
 
 export interface QuotaInfo {
@@ -58,7 +61,14 @@ export type ChatEvent =
       model: string;
       output?: string;
       error?: string;
-    };
+    }
+  | { type: "permission"; id: string; tool: string; detail: string }
+  | { type: "tool"; status: "start" | "result" | "error"; tool: string; detail: string };
+
+export interface ProjectInfo {
+  name: string;
+  path: string;
+}
 
 export interface ChatOptions {
   messages: Array<{ role: string; content: string }>;
@@ -71,9 +81,14 @@ export interface ChatOptions {
 export interface HarnessApi {
   models(): Promise<ModelInfo[]>;
   providers(): Promise<ProviderInfo[]>;
+  allProviders(): Promise<ProviderInfo[]>;
   quota(): Promise<QuotaInfo[]>;
   usage(): Promise<UsageInfo[]>;
   chat(opts: ChatOptions): AsyncGenerator<ChatEvent>;
+  setKey(keyEnv: string, value: string): Promise<void>;
+  setProject(path: string): Promise<void>;
+  respondPermission(id: string, allow: boolean): Promise<void>;
+  projects(): Promise<ProjectInfo[]>;
 }
 
 export class InProcessApi implements HarnessApi {
@@ -101,8 +116,52 @@ export class InProcessApi implements HarnessApi {
         name: p.name,
         kind: p.kind,
         models: p.models.map((m: ModelEntry) => m.id),
+        configured: true,
       })),
     );
+  }
+
+  allProviders(): Promise<ProviderInfo[]> {
+    return Promise.resolve(
+      this.engine.router.allProviders().map((p) => ({
+        id: p.id,
+        name: p.name,
+        kind: p.kind,
+        models: p.models.map((m: ModelEntry) => m.id),
+        configured: this.engine.keys.hasKey(p),
+      })),
+    );
+  }
+
+  setKey(keyEnv: string, value: string): Promise<void> {
+    this.engine.keys.set(keyEnv, value);
+    return Promise.resolve();
+  }
+
+  setProject(path: string): Promise<void> {
+    this.engine.projectRoot = path;
+    const list = this.projectsSync();
+    const existing = list.find((p) => p.path === path);
+    if (!existing) {
+      list.push({ name: basename(path) || path, path });
+      saveJSON("projects.json", list);
+    }
+    return Promise.resolve();
+  }
+
+  respondPermission(id: string, allow: boolean): Promise<void> {
+    const resolve = this.engine.permissions.get(id);
+    if (resolve) resolve(allow);
+    return Promise.resolve();
+  }
+
+  projects(): Promise<ProjectInfo[]> {
+    return Promise.resolve(this.projectsSync());
+  }
+
+  private projectsSync(): ProjectInfo[] {
+    const loaded = loadJSON<ProjectInfo[]>("projects.json");
+    return Array.isArray(loaded) ? loaded : [];
   }
 
   quota(): Promise<QuotaInfo[]> {
@@ -150,6 +209,10 @@ export class InProcessApi implements HarnessApi {
             output: ev.output,
             error: ev.error,
           };
+        } else if (ev.type === "permission") {
+          yield { type: "permission", id: ev.id, tool: ev.tool, detail: ev.detail };
+        } else if (ev.type === "tool_event") {
+          yield { type: "tool", status: ev.status, tool: ev.tool, detail: ev.detail };
         } else if (ev.type === "error") throw new Error(ev.message);
       }
       return;

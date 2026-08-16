@@ -6,6 +6,7 @@ import type { ChatMessage, ChatRequest, ChatTool, ToolCall } from "../types.js";
 import { classifyTask, shouldClassify } from "./classifier.js";
 import { detectTask } from "../router/strategies.js";
 import { estimateTokens } from "./estimate.js";
+import { executeTool, permissionNeeded } from "./tools.js";
 import { UpstreamError } from "../providers/errors.js";
 import {
   geminiStreamPayloads,
@@ -22,6 +23,8 @@ export interface EngineOptions {
   quota: QuotaTracker;
   keys: KeyStore;
   history?: UsageHistory;
+  projectRoot: string;
+  permissions: Map<string, (allow: boolean) => void>;
 }
 
 export type EngineEvent =
@@ -48,14 +51,16 @@ function* chunkToEvents(chunk: OpenAIChunk, state: ChunkState): Generator<Engine
   if (choice) {
     const delta = (choice.delta ?? {}) as {
       content?: string;
+      reasoning_content?: string;
       tool_calls?: Array<{
         index?: number;
         id?: string;
         function?: { name?: string; arguments?: string; thoughtSignature?: string };
       }>;
     };
-    if (typeof delta.content === "string" && delta.content.length) {
-      yield { type: "delta", content: delta.content };
+    const text = delta.content ?? delta.reasoning_content;
+    if (typeof text === "string" && text.length) {
+      yield { type: "delta", content: text };
     }
     if (delta.tool_calls) {
       for (const tc of delta.tool_calls) {
@@ -95,11 +100,18 @@ function* chunkToEvents(chunk: OpenAIChunk, state: ChunkState): Generator<Engine
 }
 
 function* completionToEvents(completion: {
-  choices?: Array<{ message?: { content?: string | null; tool_calls?: ToolCall[] } }>;
+  choices?: Array<{
+    message?: {
+      content?: string | null;
+      reasoning_content?: string;
+      tool_calls?: ToolCall[];
+    };
+  }>;
   usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
 }): Generator<EngineEvent> {
   const message = completion.choices?.[0]?.message;
-  if (message?.content) yield { type: "delta", content: message.content };
+  const content = message?.content || message?.reasoning_content;
+  if (content) yield { type: "delta", content };
   if (message?.tool_calls?.length) {
     yield { type: "tool_calls", toolCalls: message.tool_calls };
   }
@@ -242,19 +254,25 @@ export async function* runChat(
     };
 
     try {
+      const controller = new AbortController();
+      const deadline = setTimeout(() => controller.abort(), 90_000);
+      const clearDeadline = (): void => clearTimeout(deadline);
       let up: Response;
+      console.log(`[uhuru] trying ${decision.model.id} (${decision.reason})`);
       try {
         up =
           provider.kind === "gemini"
-            ? await sendGemini(provider, decision.model, effectiveReq, key)
-            : await fetchOpenAI(provider, decision.model, effectiveReq, key);
+            ? await sendGemini(provider, decision.model, effectiveReq, key, controller.signal)
+            : await fetchOpenAI(provider, decision.model, effectiveReq, key, controller.signal);
       } catch (err) {
+        clearDeadline();
         recordFailure(String(err));
         continue;
       }
 
       if (!up.ok) {
         const bodyText = await up.text();
+        clearDeadline();
         const err = new UpstreamError(up.status, bodyText, provider.id);
         if (!err.retryable) {
           engine.history?.record({
@@ -285,15 +303,19 @@ export async function* runChat(
       };
 
       let usage: { promptTokens: number; completionTokens: number; totalTokens: number } | undefined;
-      for await (const ev of emitUpstream(effectiveReq, provider, decision.model.id, up)) {
-        if (ev.type === "usage") {
-          usage = {
-            promptTokens: ev.promptTokens,
-            completionTokens: ev.completionTokens,
-            totalTokens: ev.totalTokens,
-          };
+      try {
+        for await (const ev of emitUpstream(effectiveReq, provider, decision.model.id, up)) {
+          if (ev.type === "usage") {
+            usage = {
+              promptTokens: ev.promptTokens,
+              completionTokens: ev.completionTokens,
+              totalTokens: ev.totalTokens,
+            };
+          }
+          yield ev;
         }
-        yield ev;
+      } finally {
+        clearDeadline();
       }
       quota.recordSuccess(provider.id);
       quota.recordUsage(provider.id, usage?.totalTokens ?? incomingTokens);
@@ -345,8 +367,73 @@ const SUBAGENT_TOOL: ChatTool = {
   },
 };
 
+const FILE_TOOLS: ChatTool[] = [
+  {
+    type: "function",
+    function: {
+      name: "read_file",
+      description:
+        "Read a text file from the project folder. Use paths relative to the project root. Returns the file content.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Path relative to the project root (e.g. notes.txt or src/main.ts)." },
+        },
+        required: ["path"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "write_file",
+      description:
+        "Create or overwrite a text file in the project folder. Use paths relative to the project root. Parent directories are created automatically.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Path relative to the project root." },
+          content: { type: "string", description: "The full file content to write." },
+        },
+        required: ["path", "content"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "list_dir",
+      description:
+        "List the contents of a directory in the project folder. Use paths relative to the project root.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Directory path relative to the project root (default '.')." },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "run_command",
+      description:
+        "Run a shell command inside the project folder. The working directory is the project root. Be careful: destructive or system-wide commands (sudo, rm -rf /, git push, downloads) require user approval.",
+      parameters: {
+        type: "object",
+        properties: {
+          command: { type: "string", description: "The shell command to execute." },
+        },
+        required: ["command"],
+      },
+    },
+  },
+];
+
+const AGENT_TOOLS: ChatTool[] = [SUBAGENT_TOOL, ...FILE_TOOLS];
+
 const ORCHESTRATOR_SYSTEM =
-  "You are an orchestrator for a free-model AI harness. You may delegate independent subtasks to subagents using the spawn_subagent tool. Use subagents when the request has parts that can be worked on separately, or when a part would be handled better by another model. When you use spawn_subagent, the subagent's output is returned as a tool result; then produce the final answer incorporating all results. For simple requests, answer directly without spawning subagents.";
+  "You are an orchestrator for a free-model AI harness. You can work in the user's project folder (project root) using the read_file, write_file, list_dir and run_command tools, and you may delegate independent subtasks to subagents using the spawn_subagent tool.\n\nRules:\n- All file paths are relative to the project root. Prefer relative paths.\n- Use write_file to create or edit files, read_file to inspect them, list_dir to explore, run_command for shell tasks (git status, tests, etc.).\n- Anything outside the project root will require user approval; avoid it unless necessary.\n- Use subagents when a part of the request can be worked on separately or would benefit from another model.\n- After using tools, produce the final answer incorporating the results.\n- For simple requests, answer directly without tools.";
 
 const SUBAGENT_SYSTEM =
   "You are a focused subagent. Complete exactly the task given to you. Be concise but thorough. Do not ask questions.";
@@ -360,7 +447,35 @@ export interface SubagentEvent {
   error?: string;
 }
 
-export type OrchestratorEvent = EngineEvent | SubagentEvent;
+export interface PermissionEvent {
+  type: "permission";
+  id: string;
+  tool: string;
+  detail: string;
+}
+
+export interface ToolEvent {
+  type: "tool_event";
+  status: "start" | "result" | "error";
+  tool: string;
+  detail: string;
+}
+
+export type OrchestratorEvent = EngineEvent | SubagentEvent | PermissionEvent | ToolEvent;
+
+function waitPermission(engine: EngineOptions, id: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      engine.permissions.delete(id);
+      resolve(false);
+    }, 5 * 60_000);
+    engine.permissions.set(id, (allow) => {
+      clearTimeout(timer);
+      engine.permissions.delete(id);
+      resolve(allow);
+    });
+  });
+}
 
 async function collectText(
   engine: EngineOptions,
@@ -386,7 +501,7 @@ export async function* runAgent(
   opts: AgentOptions = {},
 ): AsyncGenerator<OrchestratorEvent> {
   const { router } = engine;
-  const maxSteps = opts.maxSteps ?? 5;
+  const maxSteps = opts.maxSteps ?? 10;
   const strategy = req.strategy ?? "balanced";
   const messages: ChatMessage[] = [
     { role: "system", content: ORCHESTRATOR_SYSTEM },
@@ -397,7 +512,7 @@ export async function* runAgent(
     const callReq: ChatRequest = {
       ...req,
       messages,
-      tools: [SUBAGENT_TOOL],
+      tools: AGENT_TOOLS,
       stream: true,
       strategy,
       requireTools: true,
@@ -419,36 +534,29 @@ export async function* runAgent(
 
     messages.push({ role: "assistant", content: null, tool_calls: calls });
     for (const call of calls) {
-      if (call.function.name !== "spawn_subagent") {
-        messages.push({
-          role: "tool",
-          tool_call_id: call.id,
-          content: "unknown tool",
-        });
-        continue;
-      }
-      let args: { task?: string; context?: string } = {};
-      try {
-        args = JSON.parse(call.function.arguments || "{}");
-      } catch {
-        void 0;
-      }
-      const task = args.task ?? "(no task)";
-      const subtask: ChatRequest = {
-        messages: [
-          { role: "system", content: SUBAGENT_SYSTEM },
-          { role: "user", content: args.context ? `${args.context}\n\n${task}` : task },
-        ],
-        strategy: "auto",
-        stream: true,
-      };
-      const planned = router.pick(subtask);
-      yield { type: "subagent", status: "start", task, model: planned?.model.id ?? "unknown" };
-      try {
-        const { output, model } = await collectText(engine, subtask);
-        yield { type: "subagent", status: "result", task, model, output };
-        messages.push({ role: "tool", tool_call_id: call.id, content: output || "(empty)" });
-      } catch (err) {
+      if (call.function.name === "spawn_subagent") {
+        let args: { task?: string; context?: string } = {};
+        try {
+          args = JSON.parse(call.function.arguments || "{}");
+        } catch {
+          void 0;
+        }
+        const task = args.task ?? "(no task)";
+        const subtask: ChatRequest = {
+          messages: [
+            { role: "system", content: SUBAGENT_SYSTEM },
+            { role: "user", content: args.context ? `${args.context}\n\n${task}` : task },
+          ],
+          strategy: "auto",
+          stream: true,
+        };
+        const planned = router.pick(subtask);
+        yield { type: "subagent", status: "start", task, model: planned?.model.id ?? "unknown" };
+        try {
+          const { output, model } = await collectText(engine, subtask);
+          yield { type: "subagent", status: "result", task, model, output };
+          messages.push({ role: "tool", tool_call_id: call.id, content: output || "(empty)" });
+        } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         yield { type: "subagent", status: "error", task, model: "", error: msg };
         messages.push({
@@ -457,12 +565,54 @@ export async function* runAgent(
           content: `ERROR: ${msg}`,
         });
       }
+        continue;
+      }
+
+      const toolName = call.function.name;
+      let toolArgs: Record<string, unknown> = {};
+      try {
+        toolArgs = JSON.parse(call.function.arguments || "{}") as Record<string, unknown>;
+      } catch {
+        void 0;
+      }
+      const summary = toolArgs.path ? String(toolArgs.path) : String(toolArgs.command ?? "");
+      yield { type: "tool_event", status: "start", tool: toolName, detail: summary };
+
+      const perm = permissionNeeded(toolName, toolArgs, engine.projectRoot);
+      if (perm.needed) {
+        const id = `perm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const allowPromise = waitPermission(engine, id);
+        yield { type: "permission", id, tool: toolName, detail: perm.detail };
+        const allow = await allowPromise;
+        if (!allow) {
+          yield { type: "tool_event", status: "error", tool: toolName, detail: "permission denied by user" };
+          messages.push({
+            role: "tool",
+            tool_call_id: call.id,
+            content: "permission denied by user",
+          });
+          continue;
+        }
+      }
+
+      const result = await executeTool(toolName, toolArgs, engine.projectRoot, async () => true);
+      yield {
+        type: "tool_event",
+        status: result.ok ? "result" : "error",
+        tool: toolName,
+        detail: result.output.slice(0, 300),
+      };
+      messages.push({
+        role: "tool",
+        tool_call_id: call.id,
+        content: result.ok ? result.output : `ERROR: ${result.output}`,
+      });
     }
   }
 
   yield {
     type: "error",
     status: 500,
-    message: `orchestrator exceeded ${maxSteps} steps`,
+    message: `agent reached its step limit (${maxSteps}) - try splitting the request into smaller tasks`,
   };
 }

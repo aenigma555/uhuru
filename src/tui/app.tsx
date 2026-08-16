@@ -1,7 +1,8 @@
 import React, { useState } from "react";
 import { Box, Text, useApp, useInput, useStdout } from "ink";
+import { basename } from "node:path";
 import type { SessionState } from "../session.js";
-import type { HarnessApi, ModelInfo, QuotaInfo, UsageInfo } from "./client.js";
+import type { HarnessApi, ModelInfo, ProjectInfo, ProviderInfo, QuotaInfo, UsageInfo } from "./client.js";
 import { Markdown } from "./markdown.js";
 
 interface DisplayMessage {
@@ -39,6 +40,17 @@ function formatTokens(n: number): string {
   return String(n);
 }
 
+const STRATEGY_LABELS: Record<string, string> = {
+  auto: "smart",
+  cheapest: "frugal",
+  balanced: "balanced",
+  quality: "quality",
+};
+
+function strategyLabel(s: string): string {
+  return STRATEGY_LABELS[s] ?? s;
+}
+
 function truncate(text: string, max: number): string {
   if (text.length <= max) return text;
   return `${text.slice(0, max)}…`;
@@ -62,11 +74,15 @@ const COMMANDS: Array<{ name: string; desc: string }> = [
   { name: "/models", desc: "list available models" },
   { name: "/model <id>", desc: "pin a model (e.g. /model gemini/gemini-3.7-flash)" },
   { name: "/model auto", desc: "unpin, let the router decide" },
-  { name: "/strategy <s>", desc: "auto | cheapest | balanced | quality" },
+  { name: "/strategy <s>", desc: "smart | frugal | balanced | quality" },
   { name: "/quota", desc: "toggle provider quota panel" },
   { name: "/usage", desc: "toggle request usage history" },
+  { name: "/keys", desc: "show provider key status" },
+  { name: "/connect <id>", desc: "add an API key (e.g. /connect nvidia)" },
+  { name: "/project", desc: "show/switch working folder" },
+  { name: "/project add", desc: "add a project folder" },
   { name: "/providers", desc: "list configured providers" },
-  { name: "/agent", desc: "toggle subagent orchestration (Shift+Tab)" },
+  { name: "/agent", desc: "toggle subagent team mode (Shift+Tab)" },
   { name: "/clear", desc: "clear the conversation" },
   { name: "/exit", desc: "quit (also Ctrl+C)" },
 ];
@@ -82,12 +98,28 @@ function commandMatches(input: string): Array<{ name: string; desc: string }> {
 
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+const STRATEGY_COLORS: Record<string, string> = {
+  auto: "cyan",
+  cheapest: "green",
+  balanced: "blue",
+  quality: "magenta",
+};
+
+const UHURU_LOGO = [
+  "▄▄▄▄▄▄ ██  ██ ▄▄▄▄▄▄ █████▄ ▄▄▄▄▄▄",
+  "██  ██ ██  ██ ██  ██ ██▄▄██ ██  ██",
+  "██  ██ ██████ ██  ██ █████▀ ██  ██",
+  "██▄▄██ ██  ██ ██▄▄██ ██▀▀▄▄ ██▄▄██",
+  "▀▀▀▀▀▀ ██  ██ ▀▀▀▀▀▀ ██  ██ ▀▀▀▀▀▀",
+];
+
 export interface HarnessAppProps {
   api: HarnessApi;
   initialMessages?: Array<{ role: string; content: string; model?: string }>;
   initialStrategy?: string;
   initialPinned?: string;
   initialOrchestrate?: boolean;
+  initialProject?: string;
   onSessionChange?: (s: SessionState) => void;
 }
 
@@ -101,9 +133,20 @@ export function HarnessApp(props: HarnessAppProps): React.ReactElement {
   const [strategy, setStrategy] = useState(props.initialStrategy ?? "auto");
   const [pinned, setPinned] = useState<string | undefined>(props.initialPinned);
   const [orchestrate, setOrchestrate] = useState(props.initialOrchestrate ?? false);
+  const [project, setProject] = useState<string>(props.initialProject ?? process.cwd());
   const [showQuota, setShowQuota] = useState(false);
   const [showModels, setShowModels] = useState(false);
   const [showUsage, setShowUsage] = useState(false);
+  const [showKeys, setShowKeys] = useState(false);
+  const [showProjectPanel, setShowProjectPanel] = useState(false);
+  const [allProvs, setAllProvs] = useState<ProviderInfo[]>([]);
+  const [projects, setProjects] = useState<ProjectInfo[]>([]);
+  const [approval, setApproval] = useState<{ id: string; tool: string; detail: string } | null>(null);
+  const [keyEntry, setKeyEntry] = useState<string | null>(null);
+  const [keyEntryId, setKeyEntryId] = useState("");
+  const [keyEntryEnv, setKeyEntryEnv] = useState("");
+  const [keyEntryStage, setKeyEntryStage] = useState<"token" | "account">("token");
+  const [projectEntry, setProjectEntry] = useState<string | null>(null);
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [quota, setQuota] = useState<QuotaInfo[]>([]);
   const [usage, setUsage] = useState<UsageInfo[]>([]);
@@ -131,8 +174,9 @@ export function HarnessApp(props: HarnessAppProps): React.ReactElement {
       strategy,
       pinned,
       orchestrate,
+      project,
     });
-  }, [messages, strategy, pinned, orchestrate, props.onSessionChange]);
+  }, [messages, strategy, pinned, orchestrate, project, props.onSessionChange]);
 
   const rows = stdout.rows ?? 24;
 
@@ -141,8 +185,8 @@ export function HarnessApp(props: HarnessAppProps): React.ReactElement {
     setOrchestrate((v) => {
       setNotice(
         v
-          ? "orchestration off - plain chat (Shift+Tab)"
-          : "orchestration on - the orchestrator may spawn subagents on the best free model for each subtask (Shift+Tab)",
+          ? "team mode off - plain chat (Shift+Tab)"
+          : "team mode on - an orchestrator may spawn subagents on the best free model for each subtask (Shift+Tab)",
       );
       return !v;
     });
@@ -191,6 +235,82 @@ export function HarnessApp(props: HarnessAppProps): React.ReactElement {
     } catch {
       void 0;
     }
+  }
+
+  async function refreshAllProviders(): Promise<void> {
+    try {
+      setAllProvs(await api.allProviders());
+    } catch {
+      void 0;
+    }
+  }
+
+  async function refreshProjects(): Promise<void> {
+    try {
+      setProjects(await api.projects());
+    } catch {
+      void 0;
+    }
+  }
+
+  async function switchProject(path: string): Promise<void> {
+    await api.setProject(path);
+    setProject(path);
+    setNotice(`project: ${path}`);
+    void refreshProjects();
+  }
+
+  function startProjectEntry(): void {
+    setProjectEntry("");
+    setNotice("enter a folder path for the project, then press Enter (Esc to cancel)");
+  }
+
+  async function submitProjectEntry(): Promise<void> {
+    const path = (projectEntry ?? "").trim();
+    if (!path) return;
+    setProjectEntry(null);
+    await switchProject(path);
+  }
+
+  function startKeyEntry(prov: ProviderInfo): void {
+    setKeyEntryId(prov.id);
+    setKeyEntryEnv(envFor(prov.id));
+    setKeyEntryStage("token");
+    setKeyEntry("");
+    setNotice(`paste your ${prov.name} API key, then press Enter (Esc to cancel)`);
+  }
+
+  async function submitKeyEntry(forced?: string): Promise<void> {
+    const key = (forced ?? keyEntry ?? "").trim();
+    if (!key) return;
+    if (keyEntryId === "cloudflare" && keyEntryStage === "token") {
+      api.setKey("CF_API_TOKEN", key).catch(() => void 0);
+      setKeyEntryStage("account");
+      setKeyEntry("");
+      setNotice("token saved - now paste your Cloudflare Account ID, then press Enter");
+      return;
+    }
+    const env = keyEntryId === "cloudflare" && keyEntryStage === "account" ? "CF_ACCOUNT_ID" : keyEntryEnv;
+    await api.setKey(env, key);
+    setKeyEntry(null);
+    setKeyEntryId("");
+    setNotice(`${keyEntryId} configured - ready to use`);
+    void refreshAllProviders();
+    void refreshQuota();
+  }
+
+  function envFor(id: string): string {
+    const map: Record<string, string> = {
+      gemini: "GEMINI_API_KEY",
+      groq: "GROQ_API_KEY",
+      mistral: "MISTRAL_API_KEY",
+      openrouter: "OPENROUTER_API_KEY",
+      "opencode-zen": "OPENCODE_ZEN_API_KEY",
+      huggingface: "HF_TOKEN",
+      cloudflare: "CF_API_TOKEN",
+      nvidia: "NVIDIA_API_KEY",
+    };
+    return map[id] ?? `${id.toUpperCase()}_API_KEY`;
   }
 
   async function refreshModels(): Promise<void> {
@@ -244,12 +364,23 @@ export function HarnessApp(props: HarnessAppProps): React.ReactElement {
         } else if (ev.type === "subagent") {
           const line =
             ev.status === "start"
-              ? `→ subagent on ${ev.model || "router"}: ${ev.task}`
+              ? `✦ subagent on ${ev.model || "router"}: ${ev.task}`
               : ev.status === "result"
                 ? `✓ ${ev.model} returned: ${truncate(ev.output ?? "", 200)}`
                 : `✗ subagent error: ${ev.error ?? ""}`;
           items.push({ kind: "agent", text: line, model: ev.model });
           setStreamItems([...items]);
+        } else if (ev.type === "tool") {
+          const line =
+            ev.status === "start"
+              ? `🔧 ${ev.tool} ${truncate(ev.detail, 100)}`
+              : ev.status === "result"
+                ? `✓ ${ev.tool}: ${truncate(ev.detail, 200)}`
+                : `✗ ${ev.tool}: ${truncate(ev.detail, 200)}`;
+          items.push({ kind: "agent", text: line, model });
+          setStreamItems([...items]);
+        } else if (ev.type === "permission") {
+          setApproval({ id: ev.id, tool: ev.tool, detail: ev.detail });
         }
       }
       setStreamItems([]);
@@ -300,9 +431,9 @@ export function HarnessApp(props: HarnessAppProps): React.ReactElement {
       case "/strategy":
         if (["auto", "cheapest", "balanced", "quality"].includes(arg)) {
           setStrategy(arg);
-          setNotice(`strategy set to ${arg}`);
+          setNotice(`strategy set to ${arg} (${strategyLabel(arg)})`);
         } else {
-          setNotice("usage: /strategy auto | cheapest | balanced | quality");
+          setNotice("usage: /strategy smart | frugal | balanced | quality");
         }
         break;
       case "/quota":
@@ -313,6 +444,44 @@ export function HarnessApp(props: HarnessAppProps): React.ReactElement {
         setShowUsage((s) => !s);
         void refreshUsage();
         break;
+      case "/keys":
+        setShowKeys((s) => !s);
+        void refreshAllProviders();
+        break;
+      case "/project": {
+        const known = await api.projects();
+        setProjects(known);
+        if (!arg) {
+          setShowProjectPanel((s) => !s);
+        } else if (arg === "add") {
+          setShowProjectPanel(true);
+          startProjectEntry();
+        } else if (arg === "default") {
+          await switchProject(process.cwd());
+        } else {
+          const match = known.find((p) => p.name === arg || p.path === arg);
+          if (match) {
+            await switchProject(match.path);
+          } else if (arg.startsWith("/") || arg.startsWith("~") || arg.startsWith(".")) {
+            await switchProject(arg.replace(/^~/, process.env.HOME ?? ""));
+          } else {
+            setNotice(`unknown project: ${arg} (use /project add, or a folder path)`);
+          }
+        }
+        break;
+      }
+      case "/connect": {
+        const provs = await api.allProviders();
+        setAllProvs(provs);
+        if (!arg) {
+          setShowKeys(true);
+        } else {
+          const prov = provs.find((p) => p.id === arg);
+          if (!prov) setNotice(`unknown provider: ${arg} (see /keys for the list)`);
+          else startKeyEntry(prov);
+        }
+        break;
+      }
       case "/providers":
         void refreshProviders();
         break;
@@ -332,7 +501,70 @@ export function HarnessApp(props: HarnessAppProps): React.ReactElement {
       exit();
       return;
     }
+
+    if (approval !== null) {
+      const allow = key.return || ch === "y" || ch === "Y";
+      const deny = ch === "n" || ch === "N" || key.escape;
+      if (allow || deny) {
+        const id = approval.id;
+        setApproval(null);
+        void api.respondPermission(id, allow);
+      }
+      return;
+    }
+
     if (busy) return;
+
+    if (projectEntry !== null) {
+      if (key.escape || (key.ctrl && ch === "g")) {
+        setProjectEntry(null);
+        setNotice("project entry cancelled");
+        return;
+      }
+      if (key.return || /\r\n|\r|\n/.test(ch)) {
+        setProjectEntry((v) => v ?? "");
+        void submitProjectEntry();
+        return;
+      }
+      if (key.backspace || key.delete || ch === "\x7f" || ch === "\b") {
+        setProjectEntry((v) => (v ?? "").slice(0, -1));
+        return;
+      }
+      if (ch.startsWith("\x1b")) return;
+      let text = projectEntry ?? "";
+      const re = /([^\r\n]+)|(\r\n|\r|\n)/g;
+      for (const m of ch.matchAll(re)) {
+        if (m[1]) text += m[1];
+      }
+      if (text !== projectEntry) setProjectEntry(text);
+      return;
+    }
+
+    if (keyEntry !== null) {
+      if (key.escape || (key.ctrl && ch === "g")) {
+        setKeyEntry(null);
+        setKeyEntryId("");
+        setNotice("key entry cancelled");
+        return;
+      }
+      if (key.backspace || key.delete || ch === "\x7f" || ch === "\b") {
+        setKeyEntry((k) => (k ?? "").slice(0, -1));
+        return;
+      }
+      if (ch.startsWith("\x1b")) return;
+      let text = keyEntry ?? "";
+      const re = /([^\r\n]+)|(\r\n|\r|\n)/g;
+      for (const m of ch.matchAll(re)) {
+        if (m[2]) {
+          setKeyEntry(text);
+          if (text.trim()) void submitKeyEntry(text);
+          return;
+        }
+        if (m[1]) text += m[1];
+      }
+      if (text !== (keyEntry ?? "")) setKeyEntry(text);
+      return;
+    }
 
     if (key.tab) {
       if (shiftTabRef.current) {
@@ -388,46 +620,76 @@ export function HarnessApp(props: HarnessAppProps): React.ReactElement {
   const streamModel =
     [...streamItems].reverse().find((i) => i.kind === "text" && i.model)?.model ?? "";
   const cols = Math.max(40, stdout.columns ?? 100);
-  const divider = "─".repeat(Math.min(cols - 2, 160));
+  const divider = "═".repeat(Math.min(cols - 2, 160));
   const truncated = messages.length - slice.length;
+  const userWidth = Math.max(40, Math.floor(cols * 0.78));
+  const links = providers.map((p) => p.id).join(" · ");
+  const linkLabel = links.length > 62 ? `links: ${links.slice(0, 59)}…` : `links: ${links}`;
 
   return (
     <Box flexDirection="column" height={rows}>
       <Box>
-        <Text bold color="cyan">uhuru</Text>
-        <Text color="gray"> — intelligence, free.</Text>
+        <Text bold color="cyan">
+          {"╔ uhuru ═ intelligence, free"}
+        </Text>
         <Box flexGrow={1} justifyContent="flex-end">
-          <Text color="gray">
-            {providers.length > 0 ? providers.map((p) => p.id).join(" · ") : "no providers"}
+          <Text color="gray" dimColor wrap="truncate-end">
+            {linkLabel}
           </Text>
         </Box>
+        <Text bold color="cyan">
+          {" ╗"}
+        </Text>
       </Box>
-      <Text color="gray">{divider}</Text>
+      <Text color="cyan" dimColor>
+        {divider}
+      </Text>
 
       <Box flexDirection="column" flexGrow={1} overflowY="hidden">
         {truncated > 0 && slice.length > 0 && (
-          <Text color="gray">▲ {truncated} older message{truncated > 1 ? "s" : ""}</Text>
+          <Text color="gray" dimColor>
+            ▲ {truncated} older message{truncated > 1 ? "s" : ""}
+          </Text>
         )}
         {slice.map((m, i) => (
           <Box key={i} flexDirection="column" marginBottom={1}>
-            <Text color={m.role === "user" ? "green" : providerColor(m.model ?? "")}>
-              {m.role === "user" ? "you" : `model · ${truncate(m.model ?? "?", 48)}`}
-              {m.ts ? <Text color="gray">{` · ${formatClock(m.ts)}`}</Text> : null}
-            </Text>
             {m.role === "user" ? (
-              <Text color="green" wrap="wrap">
-                {m.content}
-              </Text>
+              <>
+                <Box justifyContent="flex-end">
+                  <Text color="green" bold>
+                    you
+                  </Text>
+                  <Text color="gray" dimColor>{` ▸ ${formatClock(m.ts)}`}</Text>
+                </Box>
+                <Box justifyContent="flex-end">
+                  <Box width={userWidth}>
+                    <Text color="green" wrap="wrap">
+                      {m.content}
+                    </Text>
+                  </Box>
+                </Box>
+              </>
             ) : (
-              <Markdown text={m.content} />
+              <>
+                <Text color={providerColor(m.model ?? "")}>
+                  {"◈ "}
+                  {`model · ${truncate(m.model ?? "?", 44)}`}
+                  {m.ts ? <Text color="gray" dimColor>{` · ${formatClock(m.ts)}`}</Text> : null}
+                </Text>
+                <Markdown text={m.content} />
+              </>
             )}
           </Box>
         ))}
         {streamItems.length > 0 && (
           <Box flexDirection="column" marginBottom={1}>
             <Text color={providerColor(streamModel) || "gray"}>
-              model · {truncate(streamModel || "…", 48)}
-              <Text color="gray"> · streaming…</Text>
+              {busy ? <Text color="gray">{SPINNER[spinnerIdx]} </Text> : null}
+              {"◈ "}
+              {`model · ${truncate(streamModel || "…", 44)}`}
+              <Text color="gray" dimColor>
+                {" ◜ streaming"}
+              </Text>
             </Text>
             {streamItems.map((item, i) =>
               item.kind === "text" ? (
@@ -448,32 +710,47 @@ export function HarnessApp(props: HarnessAppProps): React.ReactElement {
           </Text>
         )}
         {messages.length === 0 && streamItems.length === 0 && !busy && (
-          <Box flexDirection="column">
-            <Text color="gray">Uhuru — intelligence, free.</Text>
-            <Text color="gray">Welcome. Ask anything — the router picks the best free model.</Text>
-            <Text color="gray">Commands: /help · /models · /quota · /usage · /agent (Shift+Tab)</Text>
+          <Box flexDirection="column" marginTop={1} marginBottom={1}>
+            <Box flexDirection="column" borderStyle="double" borderColor="cyan" paddingX={2} paddingY={1}>
+              {UHURU_LOGO.map((line) => (
+                <Text key={line} color="cyan" bold>
+                  {line}
+                </Text>
+              ))}
+              <Text color="gray">
+                {"  — intelligence, free."}
+              </Text>
+            </Box>
+            <Text color="gray">
+              {"◈ "}
+              welcome, operator. the router picks the best free model for every task.
+            </Text>
+            <Text color="gray" dimColor>
+              {"◈ "}
+              commands: /help · /keys · /connect · /project · /agent (Shift+Tab)
+            </Text>
           </Box>
         )}
       </Box>
 
       {showModels && (
         <Box flexDirection="column" borderStyle="round" borderColor="cyan" marginTop={0} paddingX={1}>
-          <Text bold color="cyan">models</Text>
+          <Text bold color="cyan">◈ MODELS</Text>
           {models.slice(0, 10).map((m) => (
             <Text key={m.id} color={m.id === pinned ? "green" : providerColor(m.id)}>
-              {m.id.padEnd(52)} q{m.quality}/5 s{m.speed}/5 ctx={Math.round(m.context_window / 1024)}k
+              {m.id.padEnd(50)} q{m.quality}/5 s{m.speed}/5 ctx={Math.round(m.context_window / 1024)}k
               {m.reasoning ? " reasoning" : ""}
               {m.supports_vision ? " vision" : ""}
               {m.id === pinned ? " <pinned>" : ""}
             </Text>
           ))}
-          {models.length > 10 && <Text color="gray">... and {models.length - 10} more</Text>}
+          {models.length > 10 && <Text color="gray" dimColor>... and {models.length - 10} more</Text>}
         </Box>
       )}
 
       {showQuota && (
         <Box flexDirection="column" borderStyle="round" borderColor="yellow" marginTop={0} paddingX={1}>
-          <Text bold color="yellow">quota (60s window)</Text>
+          <Text bold color="yellow">◈ QUOTA (60s window)</Text>
           {quota.map((q) => (
             <Text key={q.provider} color={q.blocked ? "red" : "green"}>
               {q.provider.padEnd(10)} {bar(q.rpmLimit ? q.requestsInWindow / q.rpmLimit : 0)}{" "}
@@ -483,25 +760,64 @@ export function HarnessApp(props: HarnessAppProps): React.ReactElement {
               {q.failures > 0 ? ` fails=${q.failures}` : ""}
             </Text>
           ))}
-          {quota.length === 0 && <Text color="gray">no providers configured</Text>}
+          {quota.length === 0 && <Text color="gray" dimColor>no providers configured</Text>}
         </Box>
       )}
 
       {showUsage && (
         <Box flexDirection="column" borderStyle="round" borderColor="magenta" marginTop={0} paddingX={1}>
-          <Text bold color="magenta">usage history (most recent)</Text>
+          <Text bold color="magenta">◈ USAGE LOG</Text>
           {usage.map((u, i) => (
             <Text key={i} color={u.ok ? providerColor(u.model) : "red"}>
-              {formatTime(u.ts)} {truncate(u.model, 42).padEnd(42)} in={String(u.promptTokens).padStart(5)} out={String(u.completionTokens).padStart(5)} {String(u.latencyMs).padStart(5)}ms{u.ok ? "" : " FAILED"}
+              {formatTime(u.ts)} {truncate(u.model, 40).padEnd(40)} in={String(u.promptTokens).padStart(5)} out={String(u.completionTokens).padStart(5)} {String(u.latencyMs).padStart(5)}ms{u.ok ? "" : " FAILED"}
             </Text>
           ))}
-          {usage.length === 0 && <Text color="gray">no requests yet</Text>}
+          {usage.length === 0 && <Text color="gray" dimColor>no requests yet</Text>}
+        </Box>
+      )}
+
+      {showKeys && (
+        <Box flexDirection="column" borderStyle="round" borderColor="green" marginTop={0} paddingX={1}>
+          <Text bold color="green">◈ KEY STATUS (/connect &lt;id&gt; to add)</Text>
+          {allProvs.map((p) => (
+            <Text key={p.id} color={p.configured ? "green" : "gray"}>
+              {p.configured ? "✓ " : "✗ "}
+              {p.id.padEnd(14)}
+              {p.name.padEnd(36)}
+              {envFor(p.id)}
+            </Text>
+          ))}
+        </Box>
+      )}
+
+      {showProjectPanel && (
+        <Box flexDirection="column" borderStyle="round" borderColor="blue" marginTop={0} paddingX={1}>
+          <Text bold color="blue">◈ PROJECT</Text>
+          <Text color="green">
+            {"current: "}
+            {project}
+          </Text>
+          {projects.map((p) => (
+            <Text key={p.path} color={p.path === project ? "green" : "gray"}>
+              {p.path === project ? "✓ " : "  "}
+              {p.name.padEnd(20)}
+              {p.path}
+            </Text>
+          ))}
+          {projects.length === 0 && (
+            <Text color="gray" dimColor>
+              no saved projects - use /project add or /project &lt;folder-path&gt;
+            </Text>
+          )}
         </Box>
       )}
 
       {notice && (
         <Box>
-          <Text color="cyan">{notice}</Text>
+          <Text color={notice.toLowerCase().startsWith("error") ? "red" : "cyan"}>
+            {notice.toLowerCase().startsWith("error") ? "✖ " : "✦ "}
+            {notice}
+          </Text>
         </Box>
       )}
 
@@ -522,18 +838,73 @@ export function HarnessApp(props: HarnessAppProps): React.ReactElement {
         </Box>
       )}
 
-      <Box>
-        <Text color={providerColor(streamModel) || "gray"}>
-          [{strategy}
-          {orchestrate ? "·agent" : ""}
-          {pinned ? ` | ${pinned}` : ""}]
-        </Text>
-        <Text> &gt; {input}</Text>
-        {busy ? <Text color="gray">{SPINNER[spinnerIdx]}</Text> : <Text color="gray">▊</Text>}
-        <Box flexGrow={1} justifyContent="flex-end">
-          <Text color="gray">Tab complete · Shift+Tab agent · /exit</Text>
+      {approval !== null ? (
+        <Box flexDirection="column" borderStyle="round" borderColor="yellow" paddingX={1}>
+          <Text color="yellow" bold>
+            {"⚠ PERMISSION REQUESTED"}
+          </Text>
+          <Text color="yellow">
+            {"  "}
+            {approval.detail}
+          </Text>
+          <Text color="gray">
+            {"  allow? [y]es  [n]o  [Esc] cancel"}
+          </Text>
         </Box>
-      </Box>
+      ) : projectEntry !== null ? (
+        <Box>
+          <Text color="blue" bold>
+            {"╭ project ╮ "}
+          </Text>
+          <Text color="blue">{projectEntry}</Text>
+          <Text color="gray">▊</Text>
+          <Box flexGrow={1} justifyContent="flex-end">
+            <Text color="gray">Enter set · Esc cancel</Text>
+          </Box>
+        </Box>
+      ) : keyEntry !== null ? (
+        <Box>
+          <Text color="green" bold>
+            {"╭ key ╮ "}
+          </Text>
+          <Text color="green">{keyEntryId}</Text>
+          <Text color="gray">
+            {keyEntryStage === "account" ? " (account id) " : " "}
+          </Text>
+          <Text>{keyEntry}</Text>
+          {keyEntry ? <Text color="gray"> </Text> : null}
+          <Text color="gray">▊</Text>
+          <Box flexGrow={1} justifyContent="flex-end">
+            <Text color="gray">Enter save · Esc cancel</Text>
+          </Box>
+        </Box>
+      ) : (
+        <Box>
+          <Text color="cyan" bold>
+            {"▛"}
+          </Text>
+          <Text color={STRATEGY_COLORS[strategy] ?? "cyan"} bold>
+            {` ${strategyLabel(strategy).toUpperCase()}${orchestrate ? "·TEAM" : ""} `}
+          </Text>
+          <Text color="cyan" bold>
+            {"▜"}
+          </Text>
+          <Text color="blue" dimColor>
+            {` 📁 ${truncate(basename(project), 24)}`}
+          </Text>
+          <Text color="cyan">
+            {pinned ? ` ◈ ${truncate(pinned, 26)}` : " ◈"}
+          </Text>
+          <Text color="gray">{" ▸"}</Text>
+          <Text> {input}</Text>
+          {busy ? <Text color="gray">{SPINNER[spinnerIdx]}</Text> : <Text color="gray">▊</Text>}
+          <Box flexGrow={1} justifyContent="flex-end">
+            <Text color="gray" dimColor>
+              {"tab⭾ · ⇧tab team · /exit"}
+            </Text>
+          </Box>
+        </Box>
+      )}
     </Box>
   );
 }

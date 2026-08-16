@@ -3,4 +3,5 @@ export interface SessionState {
   strategy: string;
   pinned?: string;
   orchestrate: boolean;
+  project?: string;
 }

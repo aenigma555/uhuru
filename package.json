@@ -14,7 +14,8 @@
     "start": "node dist/index.js",
     "mock": "tsx src/mock/standalone.ts",
     "test": "tsx src/test/smoke.ts",
-    "real": "tsx src/test/real.ts"
+    "real": "tsx src/test/real.ts",
+    "check": "tsx src/test/check-providers.ts"
   },
   "engines": {
     "node": ">=20"

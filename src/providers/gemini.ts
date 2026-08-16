@@ -160,6 +160,7 @@ export async function sendGemini(
   model: ModelEntry,
   req: ChatRequest,
   key: string,
+  signal?: AbortSignal,
 ): Promise<Response> {
   const { contents, system, tools, generationConfig } = await toGeminiRequest(req);
   const stream = req.stream ?? false;
@@ -175,6 +176,7 @@ export async function sendGemini(
       "x-goog-api-key": key,
     },
     body: JSON.stringify(body),
+    signal: signal ?? AbortSignal.timeout(60_000),
   });
 }
 

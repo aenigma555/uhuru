@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Provider } from "../types.js";
 
@@ -17,6 +17,7 @@ export interface CustomProviderConfig {
     supportsTools?: boolean;
     supportsVision?: boolean;
     reasoning?: boolean;
+    tags?: string[];
   }>;
 }
 
@@ -38,6 +39,28 @@ export class KeyStore {
 
   get(keyEnv: string): string | undefined {
     return process.env[keyEnv] ?? this.keys[keyEnv];
+  }
+
+  set(keyEnv: string, value: string): void {
+    this.keys[keyEnv] = value;
+    this.persist();
+  }
+
+  persist(): void {
+    try {
+      const filePath = path.resolve(process.cwd(), "keys.json");
+      const raw: Record<string, unknown> = existsSync(filePath)
+        ? (JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>)
+        : {};
+      const keys = { ...(raw.keys as Record<string, string> | undefined), ...this.keys };
+      const out: Record<string, unknown> = {
+        keys,
+        customProviders: raw.customProviders ?? [],
+      };
+      writeFileSync(filePath, JSON.stringify(out, null, 2));
+    } catch (err) {
+      console.warn(`warn: could not save keys: ${String(err)}`);
+    }
   }
 
   hasKey(provider: Provider): boolean {
@@ -118,9 +141,29 @@ export function mergeCustomProviders(
         supportsTools: mm.supportsTools ?? true,
         supportsVision: mm.supportsVision ?? false,
         reasoning: mm.reasoning ?? false,
+        tags: mm.tags,
       })),
       ...(c.key ? { key: c.key } : {}),
     });
   }
   return providers;
+}
+
+export function resolveTemplates(providers: Provider[], keys: KeyStore): Provider[] {
+  return providers
+    .map((provider) => {
+      if (!provider.baseUrl.includes("{{")) return provider;
+      let missing = false;
+      const baseUrl = provider.baseUrl.replace(/\{\{(\w+)\}\}/g, (_, name: string) => {
+        const value = keys.get(name);
+        if (!value) {
+          missing = true;
+          return "";
+        }
+        return value;
+      });
+      if (missing) return null;
+      return { ...provider, baseUrl };
+    })
+    .filter((provider): provider is Provider => provider !== null);
 }

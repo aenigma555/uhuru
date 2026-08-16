@@ -30,6 +30,7 @@ export interface ChatTool {
 
 export interface TaskHints {
   hasImages: boolean;
+  coding: boolean;
   reasoning: boolean;
   long: boolean;
   lastUserLength: number;
@@ -62,6 +63,7 @@ export interface ModelEntry {
   supportsTools: boolean;
   supportsVision: boolean;
   reasoning: boolean;
+  tags?: string[];
   freeRpm?: number;
   freeTpm?: number;
 }

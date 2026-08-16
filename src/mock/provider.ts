@@ -7,6 +7,7 @@ export interface MockProviderOptions {
   modelId: string;
   maxOk?: number;
   respondWithTool?: boolean;
+  toolCalls?: Array<{ name: string; arguments: string }>;
 }
 
 export interface MockHandle {
@@ -52,11 +53,14 @@ export function createMockProvider(opts: MockProviderOptions): Promise<MockHandl
       const id = `chatcmpl-mock-${ok}`;
       const created = Math.floor(Date.now() / 1000);
 
+      const calls = opts.toolCalls ??
+        (opts.respondWithTool
+          ? [{ name: "spawn_subagent", arguments: JSON.stringify({ task: `subtask from ${opts.name}` }) }]
+          : undefined);
       const wantsTool = Boolean(
-        opts.respondWithTool &&
+        calls?.length &&
           !(payload.messages as Array<{ role?: string }> | undefined)?.some((m) => m.role === "tool"),
       );
-      const toolCallArgs = JSON.stringify({ task: `subtask from ${opts.name}` });
 
       if (wantsTool) {
         const toolChunk = (finish: boolean): string =>
@@ -71,14 +75,12 @@ export function createMockProvider(opts: MockProviderOptions): Promise<MockHandl
                 delta: finish
                   ? {}
                   : {
-                      tool_calls: [
-                        {
-                          index: 0,
-                          id: `call_sub_${ok}`,
-                          type: "function",
-                          function: { name: "spawn_subagent", arguments: toolCallArgs },
-                        },
-                      ],
+                      tool_calls: (calls ?? []).map((c, i) => ({
+                        index: i,
+                        id: `call_sub_${ok}_${i}`,
+                        type: "function",
+                        function: { name: c.name, arguments: c.arguments },
+                      })),
                     },
                 finish_reason: finish ? "tool_calls" : null,
               },
@@ -109,13 +111,11 @@ export function createMockProvider(opts: MockProviderOptions): Promise<MockHandl
                 message: {
                   role: "assistant",
                   content: null,
-                  tool_calls: [
-                    {
-                      id: `call_sub_${ok}`,
-                      type: "function",
-                      function: { name: "spawn_subagent", arguments: toolCallArgs },
-                    },
-                  ],
+                  tool_calls: (calls ?? []).map((c, i) => ({
+                    id: `call_sub_${ok}_${i}`,
+                    type: "function",
+                    function: { name: c.name, arguments: c.arguments },
+                  })),
                 },
                 finish_reason: "tool_calls",
               },
