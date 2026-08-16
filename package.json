@@ -1,0 +1,33 @@
+{
+  "name": "uhuru",
+  "version": "0.0.1",
+  "description": "Free-model AI harness with a built-in smart router: plug in free-tier API keys, route every request to the best free model, fail over when rate-limited.",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "uhuru": "dist/index.js"
+  },
+  "scripts": {
+    "dev": "tsx src/index.ts",
+    "dev:watch": "node scripts/dev-watch.mjs",
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "mock": "tsx src/mock/standalone.ts",
+    "test": "tsx src/test/smoke.ts",
+    "real": "tsx src/test/real.ts"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@types/react": "^19.2.18",
+    "ink": "^7.1.1",
+    "react": "^19.2.8"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.16.0",
+    "typescript": "^5.5.0"
+  }
+}

@@ -1,0 +1,210 @@
+import type { ModelEntry, Provider } from "../types.js";
+
+function m(
+  id: string,
+  providerId: string,
+  upstreamModel: string,
+  overrides: Partial<ModelEntry> = {},
+): ModelEntry {
+  return {
+    id,
+    providerId,
+    upstreamModel,
+    contextWindow: 131072,
+    quality: 3,
+    speed: 3,
+    supportsTools: true,
+    supportsVision: false,
+    reasoning: false,
+    ...overrides,
+  };
+}
+
+export const DEFAULT_PROVIDERS: Provider[] = [
+  {
+    id: "gemini",
+    name: "Google Gemini (AI Studio free)",
+    kind: "gemini",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    keyEnv: "GEMINI_API_KEY",
+    models: [
+      m("gemini/gemini-3.7-flash", "gemini", "gemini-3.7-flash", {
+        contextWindow: 1048576,
+        quality: 5,
+        speed: 4,
+        supportsVision: true,
+        freeRpm: 250,
+        freeTpm: 500000,
+      }),
+      m("gemini/gemini-3.6-flash", "gemini", "gemini-3.6-flash", {
+        contextWindow: 1048576,
+        quality: 5,
+        speed: 4,
+        supportsVision: true,
+        freeRpm: 250,
+        freeTpm: 500000,
+      }),
+      m("gemini/gemini-3.5-flash", "gemini", "gemini-3.5-flash", {
+        contextWindow: 1048576,
+        quality: 4,
+        speed: 4,
+        supportsVision: true,
+        freeRpm: 250,
+        freeTpm: 500000,
+      }),
+      m("gemini/gemini-3.5-flash-lite", "gemini", "gemini-3.5-flash-lite", {
+        contextWindow: 1048576,
+        quality: 3,
+        speed: 5,
+        supportsVision: true,
+        freeRpm: 250,
+        freeTpm: 500000,
+      }),
+      m("gemini/gemini-3.1-flash-lite", "gemini", "gemini-3.1-flash-lite", {
+        contextWindow: 1048576,
+        quality: 3,
+        speed: 5,
+        supportsVision: true,
+        freeRpm: 250,
+        freeTpm: 500000,
+      }),
+      m("gemini/gemini-3.1-pro-preview", "gemini", "gemini-3.1-pro-preview", {
+        contextWindow: 1048576,
+        quality: 5,
+        speed: 2,
+        reasoning: true,
+        supportsVision: true,
+        freeRpm: 5,
+        freeTpm: 250000,
+      }),
+    ],
+  },
+  {
+    id: "groq",
+    name: "Groq (free tier)",
+    kind: "openai",
+    baseUrl: "https://api.groq.com/openai/v1",
+    keyEnv: "GROQ_API_KEY",
+    models: [
+      m("groq/qwen/qwen3.6-27b", "groq", "qwen/qwen3.6-27b", {
+        quality: 4,
+        speed: 4,
+        freeRpm: 1000,
+        freeTpm: 8000,
+      }),
+      m("groq/openai/gpt-oss-120b", "groq", "openai/gpt-oss-120b", {
+        quality: 5,
+        speed: 3,
+        freeRpm: 1000,
+        freeTpm: 8000,
+      }),
+      m("groq/llama-3.3-70b-versatile", "groq", "llama-3.3-70b-versatile", {
+        quality: 3,
+        speed: 5,
+        freeRpm: 1000,
+        freeTpm: 12000,
+      }),
+      m("groq/llama-3.1-8b-instant", "groq", "llama-3.1-8b-instant", {
+        quality: 2,
+        speed: 5,
+        freeRpm: 14400,
+        freeTpm: 6000,
+      }),
+    ],
+  },
+  {
+    id: "mistral",
+    name: "Mistral (free tier)",
+    kind: "openai",
+    baseUrl: "https://api.mistral.ai/v1",
+    keyEnv: "MISTRAL_API_KEY",
+    models: [
+      m("mistral/mistral-small-2603", "mistral", "mistral-small-2603", {
+        quality: 4,
+        speed: 4,
+        supportsVision: true,
+        freeRpm: 50,
+        freeTpm: 50000,
+      }),
+      m("mistral/mistral-medium-latest", "mistral", "mistral-medium-latest", {
+        quality: 5,
+        speed: 3,
+        freeRpm: 50,
+        freeTpm: 25000,
+      }),
+      m("mistral/codestral-latest", "mistral", "codestral-latest", {
+        quality: 4,
+        speed: 4,
+        freeRpm: 125,
+        freeTpm: 625000,
+      }),
+      m("mistral/ministral-8b-latest", "mistral", "ministral-8b-latest", {
+        quality: 3,
+        speed: 5,
+        freeRpm: 188,
+        freeTpm: 625000,
+      }),
+      m("mistral/ministral-3b-latest", "mistral", "ministral-3b-latest", {
+        quality: 2,
+        speed: 5,
+        freeRpm: 750,
+        freeTpm: 1300000,
+      }),
+    ],
+  },
+  {
+    id: "openrouter",
+    name: "OpenRouter (free models)",
+    kind: "openai",
+    baseUrl: "https://openrouter.ai/api/v1",
+    keyEnv: "OPENROUTER_API_KEY",
+    models: [
+      m("openrouter/deepseek/deepseek-chat-v3.1:free", "openrouter", "deepseek/deepseek-chat-v3.1:free", {
+        quality: 4,
+        speed: 3,
+        freeRpm: 20,
+        freeTpm: 50000,
+      }),
+      m("openrouter/qwen/qwen3-235b-a22b:free", "openrouter", "qwen/qwen3-235b-a22b:free", {
+        quality: 4,
+        speed: 3,
+        freeRpm: 20,
+        freeTpm: 50000,
+      }),
+      m("openrouter/moonshotai/kimi-k2:free", "openrouter", "moonshotai/kimi-k2:free", {
+        quality: 5,
+        speed: 3,
+        reasoning: true,
+        freeRpm: 20,
+        freeTpm: 50000,
+      }),
+      m("openrouter/meta-llama/llama-3.3-70b-instruct:free", "openrouter", "meta-llama/llama-3.3-70b-instruct:free", {
+        quality: 3,
+        speed: 4,
+        freeRpm: 20,
+        freeTpm: 50000,
+      }),
+    ],
+  },
+  {
+    id: "cerebras",
+    name: "Cerebras (free tier)",
+    kind: "openai",
+    baseUrl: "https://api.cerebras.ai/v1",
+    keyEnv: "CEREBRAS_API_KEY",
+    models: [
+      m("cerebras/llama-3.3-70b", "cerebras", "llama-3.3-70b", {
+        quality: 3,
+        speed: 5,
+        freeRpm: 14,
+        freeTpm: 125000,
+      }),
+      m("cerebras/llama-3.1-8b", "cerebras", "llama-3.1-8b", {
+        quality: 2,
+        speed: 5,
+        freeRpm: 30,
+        freeTpm: 250000,
+      }),
+    ],
+  },
+];
